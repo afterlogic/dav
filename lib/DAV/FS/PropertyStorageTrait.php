@@ -7,6 +7,8 @@
 
 namespace Afterlogic\DAV\FS;
 
+use Aurora\System\Api;
+use RuntimeException;
 use Sabre\DAV\PropPatch;
 /**
  * @license https://www.gnu.org/licenses/agpl-3.0.html AGPL-3.0
@@ -29,9 +31,10 @@ trait PropertyStorageTrait
 
     public function setProperty($sName, $mValue)
     {
-        $aData = $this->getResourceData();
-        $aData['properties'][$sName] = $mValue;
-        $this->putResourceData($aData);
+        $this->modifyNodeResourceData(function (array $data) use ($sName, $mValue) {
+            $data['properties'][$sName] = $mValue;
+            return $data;
+        });
     }
 
     /**
@@ -43,20 +46,16 @@ trait PropertyStorageTrait
      */
     public function updateProperties($properties)
     {
-        $resourceData = $this->getResourceData();
-
-        foreach ($properties as $propertyName=>$propertyValue) {
-            // If it was null, we need to delete the property
-            if (is_null($propertyValue)) {
-                if (isset($resourceData['properties'][$propertyName])) {
-                    unset($resourceData['properties'][$propertyName]);
+        $this->modifyNodeResourceData(function (array $data) use ($properties) {
+            foreach ($properties as $name => $value) {
+                if ($value === null) {
+                    unset($data['properties'][$name]);
+                } else {
+                    $data['properties'][$name] = $value;
                 }
-            } else {
-                $resourceData['properties'][$propertyName] = $propertyValue;
             }
-        }
-
-        $this->putResourceData($resourceData);
+            return $data;
+        });
         return true;
     }
 
@@ -121,31 +120,25 @@ trait PropertyStorageTrait
         return is_array($data) ? $data : [];
      }
 
-     public function readResourceData($path)
-     {
-        $sData = '';
+    public function readResourceData($path)
+    {
+        return $this->withResourceDataLock($path, LOCK_SH, function () use ($path) {
+            return $this->readLockedResourceData($path);
+        });
+    }
 
-        // opening up the file, and creating a shared lock
-        $handle = fopen($path, 'a+');
-
-        if (!$handle) {
+    private function readLockedResourceData($path)
+    {
+        clearstatcache(true, $path);
+        if (!is_file($path)) {
             return [];
         }
-
-        rewind($handle);
-
-        // Reading data until the eof
-        while (!feof($handle)) {
-            $sData .= fread($handle, 8192);
+        $contents = file_get_contents($path);
+        if ($contents === false) {
+            throw new RuntimeException('Could not read DAV resource metadata');
         }
-
-        $data = $this->getData($sData);
-
-        // We're all good
-        fclose($handle);
-
-        return $data;
-     }
+        return $this->getData($contents);
+    }
 
     /**
      * Returns all the stored resource information
@@ -158,14 +151,12 @@ trait PropertyStorageTrait
         if (!file_exists($path)) {
             return ['properties' => []];
         }
+        return $this->getNodeResourceData($this->readResourceData($path), $this->getName());
+    }
 
-        $data = $this->readResourceData($path);
-
-        if (!isset($data[$this->getName()])) {
-            return ['properties' => []];
-        }
-
-        $data = $data[$this->getName()];
+    private function getNodeResourceData(array $resources, $name)
+    {
+        $data = $resources[$name] ?? [];
         if (!isset($data['properties'])) {
             $data['properties'] = [];
         }
@@ -180,20 +171,19 @@ trait PropertyStorageTrait
      */
     public function putResourceData(array $newData)
     {
-        $path = $this->getResourceInfoPath();
+        $this->mutateResourceDataFile($this->getResourceInfoPath(), function (array $data) use ($newData) {
+            $data[$this->getName()] = $newData;
+            return $data;
+        });
+    }
 
-        $data = $this->readResourceData($path);
-
-        $handle2 = fopen($path, 'w');
-        $data[$this->getName()] = $newData;
-
-        rewind($handle2);
-        $json = json_encode($data);
-        if ($json === false) {
-            $json = '{}';
-        }
-        fwrite($handle2, $json);
-        fclose($handle2);
+    protected function modifyNodeResourceData(callable $modify)
+    {
+        $name = $this->getName();
+        $this->mutateResourceDataFile($this->getResourceInfoPath(), function (array $data) use ($name, $modify) {
+            $data[$name] = $modify($this->getNodeResourceData($data, $name));
+            return $data;
+        });
     }
 
     /**
@@ -201,38 +191,72 @@ trait PropertyStorageTrait
      */
     public function deleteResourceData()
     {
-        // When we're deleting this node, we also need to delete any resource information
         $path = $this->getResourceInfoPath();
         if (!file_exists($path)) {
             return true;
         }
 
-        // opening up the file, and creating a shared lock
-        $handle = fopen($path, 'a+');
-        if (!$handle) {
-            return true;
-        }
-
-        flock($handle, LOCK_EX);
-        $data = '';
-
-        rewind($handle);
-
-        // Reading data until the eof
-        while (!feof($handle)) {
-            $data .= fread($handle, 8192);
-        }
-
-        $data = $this->getData($data);
-        if (isset($data[$this->getName()])) {
+        $this->mutateResourceDataFile($path, function (array $data) {
             unset($data[$this->getName()]);
-        }
-        ftruncate($handle, 0);
-        rewind($handle);
-        fwrite($handle, json_encode($data));
-        fclose($handle);
-
+            return $data;
+        });
         return true;
+    }
+
+    /**
+     * The optional writer receives the encoded metadata while the exclusive lock is held.
+     */
+    public function mutateResourceDataFile($path, callable $modify, ?callable $write = null): void
+    {
+        $this->withResourceDataLock($path, LOCK_EX, function () use ($path, $modify, $write) {
+            $original = $this->readLockedResourceData($path);
+            $updated = $modify($original);
+            if ($updated === $original) {
+                return;
+            }
+            $json = json_encode($updated, JSON_THROW_ON_ERROR);
+            if ($write !== null) {
+                $write($json);
+            } elseif (file_put_contents($path, $json) !== strlen($json)) {
+                throw new RuntimeException('Could not write DAV resource metadata');
+            }
+        });
+    }
+
+    private function withResourceDataLock($path, int $mode, callable $operation)
+    {
+        $dataPath = realpath(Api::DataPath());
+        $directory = realpath(dirname($path));
+        if ($dataPath === false || $directory === false) {
+            throw new RuntimeException('Could not locate the DAV resource metadata directory');
+        }
+
+        $lockDirectory = $dataPath . DIRECTORY_SEPARATOR . '.dav-metadata-locks';
+        if (!is_dir($lockDirectory) && !@mkdir($lockDirectory, 0770) && !is_dir($lockDirectory)) {
+            throw new RuntimeException('Could not create the DAV metadata lock directory');
+        }
+
+        $prefix = rtrim($dataPath, '/\\') . DIRECTORY_SEPARATOR;
+        $key = strpos($directory, $prefix) === 0 ? substr($directory, strlen($prefix)) : $directory;
+        $key = str_replace('\\', '/', $key);
+        if (PHP_OS_FAMILY === 'Windows') {
+            $key = strtolower($key);
+        }
+
+        // Replacing a sidecar does not replace its lock. Shards bound the number of lock files.
+        $lockPath = $lockDirectory . DIRECTORY_SEPARATOR . substr(hash('sha256', $key), 0, 3) . '.lock';
+        $handle = fopen($lockPath, 'c+b');
+        if ($handle === false) {
+            throw new RuntimeException('Could not open the DAV metadata lock');
+        }
+        try {
+            if (!flock($handle, $mode)) {
+                throw new RuntimeException('Could not lock DAV resource metadata');
+            }
+            return $operation();
+        } finally {
+            fclose($handle);
+        }
     }
 
     public function propPatch(PropPatch $propPatch)

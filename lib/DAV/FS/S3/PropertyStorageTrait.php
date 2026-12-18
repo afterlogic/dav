@@ -14,6 +14,11 @@ namespace Afterlogic\DAV\FS\S3;
  */
 trait PropertyStorageTrait
 {
+    protected function modifyNodeResourceData(callable $modify)
+    {
+        $this->putResourceData($modify($this->getResourceData()));
+    }
+
     protected $cache = [];
 
     public function getResourceRawData($path)
