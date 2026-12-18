@@ -167,8 +167,7 @@ class IMipPlugin extends \Sabre\CalDAV\Schedule\IMipPlugin
 
         $htmlBody = '';
 
-        // Generate HTML body for REQUEST and REPLY
-        if ($method === 'REQUEST' || $method === 'REPLY') {
+        if ($method === 'REQUEST') {
             $oUser = Module::getInstance()->GetUserByPublicId($senderEmail);
 
             /** @var \Sabre\VObject\Property\ICalendar\DateTime $oDTSTART */
@@ -193,7 +192,9 @@ class IMipPlugin extends \Sabre\CalDAV\Schedule\IMipPlugin
                 $iTipMessage->message->VEVENT->LOCATION, 
                 $iTipMessage->message->VEVENT->DESCRIPTION
             );
+        }
 
+        if ($method === 'REQUEST' || $method === 'REPLY') {
             foreach ($iTipMessage->message->VEVENT->ATTENDEE as &$attendee) {
                 $sAttendee = (string) $attendee;
                 $iPos = strpos($sAttendee, 'principals/');
